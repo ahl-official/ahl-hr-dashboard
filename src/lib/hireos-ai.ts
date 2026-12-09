@@ -5,6 +5,40 @@ import { parseFinalReport, type buildFinalReportMessages } from "./final-evaluat
 
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || process.env.OPENAI_API_KEY || "";
 
+export function detectRequiredTestLanguage(mustCheckSkills = ""): { langCode: string; label: string } {
+  const s = mustCheckSkills.toLowerCase();
+  const checks: Array<{ pattern: RegExp; langCode: string; label: string }> = [
+    { pattern: /\bhindi\b/, langCode: "hi-IN", label: "Hindi" },
+    { pattern: /\bmarathi\b/, langCode: "mr-IN", label: "Marathi" },
+    { pattern: /\b(chinese|mandarin)\b/, langCode: "zh-CN", label: "Chinese" },
+    { pattern: /\btamil\b/, langCode: "ta-IN", label: "Tamil" },
+    { pattern: /\bgujarati\b/, langCode: "gu-IN", label: "Gujarati" },
+    { pattern: /\bbengali\b/, langCode: "bn-IN", label: "Bengali" },
+    { pattern: /\bkannada\b/, langCode: "kn-IN", label: "Kannada" },
+    { pattern: /\btelugu\b/, langCode: "te-IN", label: "Telugu" },
+  ];
+  const matched = checks.filter((c) => c.pattern.test(s));
+  const hasEnglish = /\benglish\b/.test(s);
+
+  if (matched.length === 1 && !hasEnglish) {
+    return { langCode: matched[0].langCode, label: matched[0].label };
+  }
+  if (matched.length >= 1 && hasEnglish) {
+    // Multilingual role (e.g. "English and Hindi"): keep speech recognition on primary non-English or English, allow both in grading
+    return {
+      langCode: matched[0].langCode,
+      label: `${matched.map((m) => m.label).join(" / ")} or English`,
+    };
+  }
+  if (matched.length > 1) {
+    return {
+      langCode: matched[0].langCode,
+      label: matched.map((m) => m.label).join(" / "),
+    };
+  }
+  return { langCode: "en-US", label: "English" };
+}
+
 type QuestionItem = {
   id: number;
   question: string;
@@ -135,6 +169,7 @@ export async function generateTestQuestionsWithAI(params: {
 export async function gradeTestWithAI(params: {
   candidateName: string;
   position: string;
+  requiredLanguage?: string;
   questions: Array<{
     id: number;
     question: string;
@@ -142,7 +177,7 @@ export async function gradeTestWithAI(params: {
     candidateAnswer: string;
   }>;
 }) {
-  const { candidateName, position, questions } = params;
+  const { candidateName, position, requiredLanguage = "English", questions } = params;
 
   if (OPENROUTER_API_KEY) {
     try {
@@ -150,7 +185,7 @@ export async function gradeTestWithAI(params: {
         {
           role: "system",
           content:
-            "You are an expert hiring manager and evaluator. Review candidate answers against the questions and evaluation criteria. Grade each question from 0 to 100, calculate the overall average score, provide brief feedback for each question, and write a 2-3 sentence executive evaluation summary. Output ONLY a valid JSON object with keys: overallScore (number 0-100), aiSummary (string), perQuestionResults (array of objects with id, score, feedback).",
+            `You are an expert hiring manager and evaluator. Review candidate answers against the questions and evaluation criteria. IMPORTANT: All answers MUST be in clear ${requiredLanguage}. If a response is mostly in the wrong language, garbled, or unintelligible, score that question low (0 to 25) and explicitly note the language/communication issue in both the question feedback and the executive summary. Grade each question from 0 to 100, calculate the overall average score, provide brief feedback for each question, and write a 2-3 sentence executive evaluation summary. Output ONLY a valid JSON object with keys: overallScore (number 0-100), aiSummary (string), perQuestionResults (array of objects with id, score, feedback).`,
         },
         {
           role: "user",
@@ -176,12 +211,41 @@ export async function gradeTestWithAI(params: {
         const content = data.choices?.[0]?.message?.content;
         if (content) {
           const parsed = JSON.parse(content);
+          const aiResults: Array<{ id: number; score: number; feedback: string }> = Array.isArray(parsed.perQuestionResults)
+            ? parsed.perQuestionResults
+            : [];
+
+          const normalizedResults = questions.map((q) => {
+            const ans = (q.candidateAnswer || "").trim();
+            if (!ans) {
+              return { id: q.id, score: 0, feedback: "No response provided (skipped)." };
+            }
+            const found = aiResults.find((r) => Number(r.id) === Number(q.id));
+            const rawScore = found && Number.isFinite(Number(found.score)) ? Number(found.score) : 0;
+            return {
+              id: q.id,
+              score: Math.min(100, Math.max(0, Math.round(rawScore))),
+              feedback: String(found?.feedback || "Response evaluated."),
+            };
+          });
+
+          const avgScore =
+            normalizedResults.length > 0
+              ? Math.round(normalizedResults.reduce((sum, r) => sum + r.score, 0) / normalizedResults.length)
+              : 0;
+
+          const parsedOverall = Number(parsed.overallScore);
+          const finalOverall =
+            normalizedResults.length > 0
+              ? avgScore
+              : Number.isFinite(parsedOverall)
+              ? Math.min(100, Math.max(0, Math.round(parsedOverall)))
+              : 0;
+
           return {
-            overallScore: Math.round(Number(parsed.overallScore) || 75),
-            aiSummary: String(parsed.aiSummary || "Assessment completed successfully."),
-            perQuestionResults: Array.isArray(parsed.perQuestionResults)
-              ? parsed.perQuestionResults
-              : questions.map((q) => ({ id: q.id, score: 75, feedback: "Response evaluated." })),
+            overallScore: finalOverall,
+            aiSummary: String(parsed.aiSummary || "Assessment completed."),
+            perQuestionResults: normalizedResults,
           };
         }
       }

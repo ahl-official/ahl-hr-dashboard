@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { createHireOSCandidate, getAllICPs } from "@/lib/hireos-sheets";
-import { generateTestQuestionsWithAI } from "@/lib/hireos-ai";
+import { detectRequiredTestLanguage, generateTestQuestionsWithAI } from "@/lib/hireos-ai";
 
 export async function POST(req: Request) {
   try {
@@ -43,8 +43,10 @@ export async function POST(req: Request) {
       ? customQuestions.map((q: any) => (typeof q === "string" ? q.trim() : "")).filter(Boolean)
       : [];
 
+    const detectedLang = detectRequiredTestLanguage(mustCheckSkills || "");
+
     // Generate AI questions
-    const questions = await generateTestQuestionsWithAI({
+    const rawQuestions = await generateTestQuestionsWithAI({
       candidateName: name,
       position,
       resumeText: resumeText || "",
@@ -53,6 +55,10 @@ export async function POST(req: Request) {
       customQuestions: validCustomQuestions,
       icpContent: icpContent || "",
     });
+
+    const questions = rawQuestions.map((q, idx) =>
+      idx === 0 ? { ...q, langCode: detectedLang.langCode, langLabel: detectedLang.label } : q
+    );
 
     const parsedTimeLimit = Number(timeLimit) || 15;
 

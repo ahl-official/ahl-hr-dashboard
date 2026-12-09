@@ -43,6 +43,7 @@ export async function POST(req: Request) {
     const evaluation = await gradeTestWithAI({
       candidateName: test.name,
       position: test.position,
+      requiredLanguage: test.languageLabel || "English",
       questions: questionItems,
     });
 

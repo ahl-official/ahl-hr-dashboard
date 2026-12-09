@@ -57,7 +57,7 @@ const DISC_FILTER_OPTIONS = [
 
 export default function AiTestsPage() {
   const router = useRouter();
-  const [activeTab, setActiveTab] = useState<"generate" | "icp" | "results" | "employee_disc" | "audio">("generate");
+  const [activeTab, setActiveTab] = useState<"generate" | "kits" | "results" | "employee_disc" | "audio">("generate");
 
   // Candidates & Stats
   const [candidates, setCandidates] = useState<any[]>([]);
@@ -70,6 +70,10 @@ export default function AiTestsPage() {
   const [discFilter, setDiscFilter] = useState("");
   const [selectedCandidates, setSelectedCandidates] = useState<string[]>([]);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  // Resume upload state
+  const [parsingResume, setParsingResume] = useState(false);
+  const [resumeFileName, setResumeFileName] = useState("");
 
   // Detail Drawer state
   const [selectedCandidate, setSelectedCandidate] = useState<any | null>(null);
@@ -335,7 +339,7 @@ export default function AiTestsPage() {
         <div className="flex space-x-1.5 sm:space-x-2 overflow-x-auto">
           {[
             { key: "generate", label: "Generate Assessment", icon: FilePlus2 },
-            { key: "icp", label: "ICPs (Profiles)", icon: BookOpen },
+            { key: "kits", label: "Position Kits", icon: BookOpen },
             { key: "results", label: `Candidate Results (${candidates.length})`, icon: Users },
             { key: "employee_disc", label: "Employee DISC", icon: UserCheck },
             { key: "audio", label: "Audio Review", icon: Mic },
@@ -519,16 +523,54 @@ export default function AiTestsPage() {
                 </div>
               </div>
 
-              <div className="space-y-1">
-                <label className="text-xs font-semibold text-navy flex items-center justify-between">
-                  <span>Resume Content or Key Highlights</span>
-                  <span className="text-[10px] text-muted">Paste text or summary</span>
-                </label>
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-navy">
+                    Resume Content or Key Highlights
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-borderline bg-canvas hover:border-primary text-[11px] font-semibold text-primary cursor-pointer transition-colors">
+                    {parsingResume ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <UploadCloud className="w-3.5 h-3.5" />
+                    )}
+                    <span>{parsingResume ? "Extracting PDF…" : resumeFileName ? `PDF: ${resumeFileName}` : "Upload PDF Resume"}</span>
+                    <input
+                      type="file"
+                      accept=".pdf,application/pdf"
+                      className="hidden"
+                      disabled={parsingResume}
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        setParsingResume(true);
+                        setGenerateError("");
+                        try {
+                          const fd = new FormData();
+                          fd.append("file", file);
+                          const res = await fetch("/api/recruitment/parse-resume", { method: "POST", body: fd });
+                          const json = await res.json();
+                          if (!json.success) {
+                            setGenerateError(json.message || "Could not read PDF resume.");
+                          } else {
+                            setFormResumeText(json.data.text);
+                            setResumeFileName(json.data.fileName);
+                          }
+                        } catch {
+                          setGenerateError("Failed to upload PDF resume.");
+                        } finally {
+                          setParsingResume(false);
+                          e.target.value = "";
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
                 <textarea
                   rows={4}
                   value={formResumeText}
                   onChange={(e) => setFormResumeText(e.target.value)}
-                  placeholder="Paste candidate background, previous roles, techniques mastered, or portfolio notes..."
+                  placeholder="Upload a PDF resume above or paste candidate background, previous roles, techniques mastered..."
                   className="w-full text-xs bg-canvas border border-borderline rounded-lg p-2.5 text-navy placeholder:text-muted focus:outline-none focus:ring-1 focus:ring-primary"
                 />
               </div>
@@ -696,9 +738,9 @@ export default function AiTestsPage() {
       )}
 
       {/* ────────────────────────────────────────────────────────── */}
-      {/* TAB 2: IDEAL CANDIDATE PROFILES (ICPs) */}
+      {/* TAB 2: POSITION KITS */}
       {/* ────────────────────────────────────────────────────────── */}
-      {activeTab === "icp" && <PositionKitsTab />}
+      {activeTab === "kits" && <PositionKitsTab />}
 
       {/* ────────────────────────────────────────────────────────── */}
       {/* TAB 3: CANDIDATE RESULTS & RECORDS */}
@@ -775,6 +817,7 @@ export default function AiTestsPage() {
                     </th>
                     <th className="py-3 px-4">Candidate</th>
                     <th className="py-3 px-4">Position</th>
+                    <th className="py-3 px-4">Test Date &amp; Time</th>
                     <th className="py-3 px-4">Score</th>
                     <th className="py-3 px-4">Status</th>
                     <th className="py-3 px-4">Integrity (Tab Switches)</th>
@@ -804,6 +847,35 @@ export default function AiTestsPage() {
                         <div className="text-[10px] text-muted font-normal">{c.mobile}</div>
                       </td>
                       <td className="py-3 px-4 text-slate-700">{c.position}</td>
+                      <td className="py-3 px-4 text-xs text-slate-600 whitespace-nowrap">
+                        {c.submittedAt ? (
+                          <div>
+                            <div className="font-medium text-navy">
+                              {new Date(c.submittedAt).toLocaleDateString("en-IN", {
+                                day: "2-digit",
+                                month: "short",
+                                year: "numeric",
+                              })}
+                            </div>
+                            <div className="text-[10px] text-muted">
+                              {new Date(c.submittedAt).toLocaleTimeString("en-IN", {
+                                hour: "2-digit",
+                                minute: "2-digit",
+                              })}
+                            </div>
+                          </div>
+                        ) : c.createdAt ? (
+                          <div className="text-[10px] text-muted">
+                            Sent{" "}
+                            {new Date(c.createdAt).toLocaleDateString("en-IN", {
+                              day: "2-digit",
+                              month: "short",
+                            })}
+                          </div>
+                        ) : (
+                          <span className="text-muted">—</span>
+                        )}
+                      </td>
                       <td className="py-3 px-4">
                         {c.score !== null && !isNaN(c.score) ? (
                           <span

@@ -15,14 +15,25 @@ import {
 import extractedData from "./fms-extracted-data.json" with { type: "json" };
 import { applyStatusDates } from "./candidate-fms-schema.ts";
 
-// In-memory cache for fast local access and mutations
-let cachedCandidates: FmsCandidate[] | null = null;
-let lastCandidatesFetchTime = 0;
+// In-memory cache stored on globalThis so Next.js dev route reloads don't wipe local candidates
+const gFms = globalThis as unknown as {
+  __ahlFmsCandidatesCache?: FmsCandidate[] | null;
+  __ahlFmsCandidatesFetchTime?: number;
+};
+
+let cachedCandidates: FmsCandidate[] | null = gFms.__ahlFmsCandidatesCache ?? null;
+let lastCandidatesFetchTime = gFms.__ahlFmsCandidatesFetchTime ?? 0;
 const CACHE_TTL_MS = 3000;
 
+function syncCache(next: FmsCandidate[] | null, fetchTime = Date.now()) {
+  cachedCandidates = next;
+  lastCandidatesFetchTime = fetchTime;
+  gFms.__ahlFmsCandidatesCache = next;
+  gFms.__ahlFmsCandidatesFetchTime = fetchTime;
+}
+
 export function invalidateFmsCandidatesCache() {
-  cachedCandidates = null;
-  lastCandidatesFetchTime = 0;
+  syncCache(null, 0);
 }
 
 export function isTestRunner(): boolean {
@@ -546,15 +557,14 @@ export async function getFmsCandidatesStore(forceRefresh = false): Promise<FmsCa
   try {
     const { getAllFmsCandidates } = await import("./fms-sheets.ts");
     const live = await getAllFmsCandidates();
-    cachedCandidates = live;
-    lastCandidatesFetchTime = now;
-    return cachedCandidates;
+    syncCache(live, now);
+    return live;
   } catch (err) {
     console.warn("[fms-candidates-store] Live Google Sheets fetch failed, using memory cache:", err);
     if (!cachedCandidates) {
-      cachedCandidates = [];
+      syncCache([], 0);
     }
-    return cachedCandidates;
+    return cachedCandidates || [];
   }
 }
 
@@ -678,8 +688,7 @@ export async function addFmsCandidateStore(input: AddCandidateInput): Promise<Fm
   }
 
   current.unshift(newRecord);
-  cachedCandidates = current;
-  lastCandidatesFetchTime = Date.now();
+  syncCache(current, Date.now());
 
   return newRecord;
 }

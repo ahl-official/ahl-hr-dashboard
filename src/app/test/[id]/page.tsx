@@ -44,6 +44,8 @@ interface TestData {
   score: number | null;
   timeLimit: number;
   tabSwitches: number;
+  languageCode?: string;
+  languageLabel?: string;
   questions: TestQuestion[];
 }
 
@@ -390,7 +392,7 @@ export default function CandidateTestPage() {
         const recognition = new SpeechRecognition();
         recognition.continuous = true;
         recognition.interimResults = true;
-        recognition.lang = "en-US";
+        recognition.lang = testData?.languageCode || "en-US";
 
         let accumulatedTranscript = "";
 

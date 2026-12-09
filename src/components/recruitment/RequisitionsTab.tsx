@@ -27,6 +27,7 @@ import {
   ExternalLink,
   SlidersHorizontal,
   Edit3,
+  Crosshair,
 } from "lucide-react";
 import type { FmsRequisition } from "@/types/fms";
 import { CreatableSelect } from "@/components/ui/CreatableSelect";
@@ -34,6 +35,7 @@ import { CreatableSelect } from "@/components/ui/CreatableSelect";
 interface RequisitionsTabProps {
   onSelectRequisition?: (req: FmsRequisition) => void;
   onAddCandidateForReq?: (req: FmsRequisition) => void;
+  onHuntCandidatesForReq?: (req: FmsRequisition) => void;
 }
 
 const DEPARTMENTS_LIST = [
@@ -52,6 +54,7 @@ const DEPARTMENTS_LIST = [
 export default function RequisitionsTab({
   onSelectRequisition,
   onAddCandidateForReq,
+  onHuntCandidatesForReq,
 }: RequisitionsTabProps) {
   const [requisitions, setRequisitions] = useState<FmsRequisition[]>([]);
   const [loading, setLoading] = useState(true);
@@ -1379,6 +1382,19 @@ export default function RequisitionsTab({
                       >
                         <Users className="w-3.5 h-3.5 text-primary" />
                         <span>View Candidates in FMS</span>
+                      </button>
+                    )}
+                    {onHuntCandidatesForReq && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onHuntCandidatesForReq(selectedReq);
+                          setSelectedReq(null);
+                        }}
+                        className="px-3.5 py-2 font-semibold bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100 rounded-lg flex items-center gap-1.5 shadow-2xs cursor-pointer"
+                      >
+                        <Crosshair className="w-3.5 h-3.5" />
+                        <span>Hunt Candidates</span>
                       </button>
                     )}
                     {onAddCandidateForReq && (

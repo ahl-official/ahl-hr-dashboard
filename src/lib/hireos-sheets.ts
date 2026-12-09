@@ -1,9 +1,36 @@
 import "server-only";
 
+import fs from "fs";
+import path from "path";
 import { googleRequest } from "./google-auth";
 import { ICP_MASTER_HEADERS, icpMasterRow, parseIcpMasterRow, type PositionKitRecord } from "./position-kit.ts";
 
 const SHEETS_BASE = "https://sheets.googleapis.com/v4/spreadsheets";
+
+function isHireOSSheetsConfigured(): boolean {
+  if (!process.env.HIREOS_SPREADSHEET_ID?.trim()) return false;
+  if (process.env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim()) return true;
+  return fs.existsSync(path.join(process.cwd(), "service account.json"));
+}
+
+const localHireOSGlobal = globalThis as typeof globalThis & {
+  __ahlLocalHireOSCandidates?: HireOSCandidate[];
+  __ahlLocalHireOSKits?: PositionKitRecord[];
+};
+
+function getLocalHireOSCandidates(): HireOSCandidate[] {
+  if (!localHireOSGlobal.__ahlLocalHireOSCandidates) {
+    localHireOSGlobal.__ahlLocalHireOSCandidates = [];
+  }
+  return localHireOSGlobal.__ahlLocalHireOSCandidates;
+}
+
+function getLocalHireOSKits(): PositionKitRecord[] {
+  if (!localHireOSGlobal.__ahlLocalHireOSKits) {
+    localHireOSGlobal.__ahlLocalHireOSKits = [];
+  }
+  return localHireOSGlobal.__ahlLocalHireOSKits;
+}
 
 function getHireOSSpreadsheetId() {
   const id = process.env.HIREOS_SPREADSHEET_ID;
@@ -79,6 +106,9 @@ export async function clearHireOSValues(range: string) {
 // ==========================================
 
 export async function getHireOSCandidates(): Promise<HireOSCandidate[]> {
+  if (!isHireOSSheetsConfigured()) {
+    return [...getLocalHireOSCandidates()];
+  }
   const [candidateRows, psychometricRows] = await Promise.all([
     getHireOSValues("HireOS_Candidates!A2:O"),
     getHireOSValues("PsychometricResults!A2:O").catch(() => []),
@@ -134,6 +164,25 @@ export async function getCandidateDetails(candidateId: string) {
   const candidate = candidates.find((c) => c.candidateId === candidateId || c.id === candidateId);
   if (!candidate) return null;
 
+  if (!isHireOSSheetsConfigured()) {
+    const qs = (candidate.questions || []).map((q: any) => ({
+      id: Number(q.id),
+      category: String(q.category || q.topic || "Technical"),
+      question: String(q.question || ""),
+      expectedAnswer: String(q.expectedAnswer || ""),
+      candidateAnswer: String(q.candidateAnswer || ""),
+      score: q.score !== undefined && q.score !== null ? Number(q.score) : null,
+      feedback: String(q.feedback || ""),
+    }));
+    return {
+      ...candidate,
+      questions: qs,
+      perQuestionScores: qs.map((q) => ({ score: q.score || 0 })),
+      candidateAnswers: qs.map((q) => q.candidateAnswer),
+      questionTypes: qs.map((q) => q.category),
+    };
+  }
+
   // Question details from HireOS_Questions
   const qRows = await getHireOSValues("HireOS_Questions!A2:H");
   const questions = qRows
@@ -176,6 +225,37 @@ export async function createHireOSCandidate(candidate: {
 }) {
   const now = new Date().toISOString();
   const timeLimit = Number(candidate.timeLimit || 15);
+
+  if (!isHireOSSheetsConfigured()) {
+    getLocalHireOSCandidates().unshift({
+      id: candidate.candidateId,
+      candidateId: candidate.candidateId,
+      name: candidate.name,
+      mobile: candidate.mobile,
+      email: candidate.email || "",
+      position: candidate.position,
+      experience: candidate.experience || "",
+      status: "Pending",
+      score: null,
+      tabSwitches: 0,
+      createdAt: now,
+      submittedAt: null,
+      testUrl: candidate.testUrl,
+      timeLimit,
+      questions: candidate.questions.map((q) => ({
+        id: q.id,
+        question: q.question,
+        expectedAnswer: q.expectedAnswer,
+        topic: q.topic,
+        difficulty: q.difficulty,
+        candidateAnswer: "",
+        score: null,
+        feedback: "",
+      })),
+    });
+    return { candidateId: candidate.candidateId, createdAt: now };
+  }
+
   const candidateRow = [
     candidate.candidateId,
     candidate.name,
@@ -215,6 +295,12 @@ export async function createHireOSCandidate(candidate: {
 }
 
 export async function deleteCandidate(candidateId: string) {
+  if (!isHireOSSheetsConfigured()) {
+    const store = getLocalHireOSCandidates();
+    const idx = store.findIndex((c) => c.candidateId === candidateId || c.id === candidateId);
+    if (idx !== -1) store.splice(idx, 1);
+    return { success: true };
+  }
   const rows = await getHireOSValues("HireOS_Candidates!A:A");
   const remainingCandidates = [];
   const allRows = await getHireOSValues("HireOS_Candidates!A1:N");
@@ -233,6 +319,12 @@ export async function deleteCandidate(candidateId: string) {
 
 export async function deleteCandidates(candidateIds: string[]) {
   const set = new Set(candidateIds);
+  if (!isHireOSSheetsConfigured()) {
+    localHireOSGlobal.__ahlLocalHireOSCandidates = getLocalHireOSCandidates().filter(
+      (c) => !set.has(c.candidateId) && !set.has(c.id)
+    );
+    return { success: true };
+  }
   const allRows = await getHireOSValues("HireOS_Candidates!A1:N");
   const headers = allRows[0];
   const remainingCandidates = [];
@@ -261,6 +353,30 @@ export async function submitCandidateTest(payload: {
   }>;
 }) {
   const now = new Date().toISOString();
+
+  if (!isHireOSSheetsConfigured()) {
+    const store = getLocalHireOSCandidates();
+    const cand = store.find((c) => c.candidateId === payload.candidateId || c.id === payload.candidateId);
+    if (cand) {
+      cand.status = "Completed";
+      cand.score = payload.overallScore;
+      cand.tabSwitches = payload.tabSwitches;
+      cand.submittedAt = now;
+      cand.aiSummary = payload.aiSummary;
+      cand.questions = (cand.questions || []).map((q) => {
+        const ans = payload.answers.find((a) => a.id === q.id)?.answer || "";
+        const res = payload.perQuestionResults.find((r) => r.id === q.id);
+        return {
+          ...q,
+          candidateAnswer: ans,
+          score: res ? res.score : null,
+          feedback: res ? res.feedback : "",
+        };
+      });
+    }
+    return { success: true, submittedAt: now };
+  }
+
   const candidateRows = await getHireOSValues("HireOS_Candidates!A:A");
   const rowIndex = candidateRows.findIndex((r) => String(r[0]) === payload.candidateId) + 1;
 
@@ -296,6 +412,9 @@ export async function submitCandidateTest(payload: {
 // ==========================================
 
 export async function getAllICPs(): Promise<PositionKitRecord[]> {
+  if (!isHireOSSheetsConfigured()) {
+    return [...getLocalHireOSKits()];
+  }
   const rows = await getHireOSValues("ICP_Master!A2:K");
   return rows.map(parseIcpMasterRow).filter((r) => r.icpId);
 }
@@ -307,14 +426,23 @@ export async function getActiveICPs() {
 
 /** Inserts or replaces one Position Kit row (columns A:K of ICP_Master). */
 export async function savePositionKit(record: PositionKitRecord): Promise<PositionKitRecord> {
+  const rec = record.icpId
+    ? record
+    : { ...record, icpId: `ICP_${record.roleName.replace(/[^a-zA-Z0-9]/g, "_").toUpperCase()}_${Date.now().toString(36)}` };
+
+  if (!isHireOSSheetsConfigured()) {
+    const kits = getLocalHireOSKits();
+    const idx = kits.findIndex((k) => k.icpId === rec.icpId);
+    if (idx >= 0) kits[idx] = rec;
+    else kits.unshift(rec);
+    return rec;
+  }
+
   const header = (await getHireOSValues("ICP_Master!A1:K1"))[0] || [];
   if (header.length < ICP_MASTER_HEADERS.length) {
     // Older sheets only have A:G; label the kit and approval columns.
     await updateHireOSValues("ICP_Master!A1:K1", [ICP_MASTER_HEADERS]);
   }
-  const rec = record.icpId
-    ? record
-    : { ...record, icpId: `ICP_${record.roleName.replace(/[^a-zA-Z0-9]/g, "_").toUpperCase()}_${Date.now().toString(36)}` };
   const ids = await getHireOSValues("ICP_Master!A:A");
   const rowNumber = ids.findIndex((r) => String(r[0] ?? "") === rec.icpId) + 1;
   if (rowNumber > 1) {
@@ -399,6 +527,7 @@ export async function saveAudioReview(review: {
 export async function getCandidateTestById(candidateId: string) {
   const candidate = await getCandidateDetails(candidateId);
   if (!candidate) return null;
+  const firstQ = (candidate.questions || [])[0] as any;
   return {
     candidateId: candidate.id || candidate.candidateId,
     name: candidate.name,
@@ -407,6 +536,8 @@ export async function getCandidateTestById(candidateId: string) {
     score: candidate.score,
     timeLimit: Number(candidate.timeLimit || 15),
     tabSwitches: candidate.tabSwitches,
+    languageCode: String(firstQ?.langCode || "en-US"),
+    languageLabel: String(firstQ?.langLabel || "English"),
     questions: (candidate.questions || []).map((q: any) => ({
       id: q.id,
       category: q.category || q.topic || "Technical",

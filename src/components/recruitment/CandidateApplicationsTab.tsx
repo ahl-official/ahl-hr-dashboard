@@ -30,10 +30,65 @@ import {
   ArrowRight,
   ShieldAlert,
   Edit3,
+  Upload,
 } from "lucide-react";
 import type { FmsCandidate, FmsRequisition } from "@/types/fms";
+import type { HunterCandidate, LocalJobPost } from "@/lib/hunter-local-store";
 import { normalizeFmsPhone } from "@/lib/fms-rules";
 import { CreatableSelect } from "@/components/ui/CreatableSelect";
+
+type CandidateOrigin = "All" | "AI Hunt" | "Job Post Form" | "Manual Add";
+
+function detectFmsOrigin(cand: FmsCandidate): Exclude<CandidateOrigin, "All"> {
+  const n = (cand.notes || "").toLowerCase();
+  if (n.includes("[ai hunt")) return "AI Hunt";
+  if (n.includes("[job post") || cand.id.startsWith("APP-")) return "Job Post Form";
+  return "Manual Add";
+}
+
+function originBadgeClass(origin: Exclude<CandidateOrigin, "All">): string {
+  if (origin === "AI Hunt") return "bg-blue-50 text-blue-700 border-blue-200";
+  if (origin === "Job Post Form") return "bg-emerald-50 text-emerald-700 border-emerald-200";
+  return "bg-purple-50 text-purple-700 border-purple-200";
+}
+
+function getCandidateScore(
+  cand: FmsCandidate,
+  requisitions: FmsRequisition[]
+): { score: number; justification: string } {
+  const noteMatch = (cand.notes || "").match(/(?:AI Score|AI Hunter)\s+(\d+(?:\.\d+)?)\/10\]\s*([^\n]*)/i);
+  if (noteMatch) {
+    return {
+      score: Math.min(10, Math.max(1, Math.round(Number(noteMatch[1])))),
+      justification: noteMatch[2]?.trim() || "Scored against role requirements.",
+    };
+  }
+
+  const cvReport = cand.stageData?.ar?.cvScreening as { matchScore?: number; summary?: string } | undefined;
+  if (cvReport && typeof cvReport.matchScore === "number") {
+    return {
+      score: Math.min(10, Math.max(1, Math.round(cvReport.matchScore / 10))),
+      justification: cvReport.summary || `AI CV match ${cvReport.matchScore}%.`,
+    };
+  }
+
+  const req = requisitions.find((r) => r.id === cand.requisitionId);
+  const jdText = `${req?.jobTitle || cand.position || ""} ${req?.department || ""} ${req?.notes || ""}`.toLowerCase();
+  const candText = `${cand.position || ""} ${cand.skills || ""} ${cand.experience || ""} ${cand.city || ""}`.toLowerCase();
+  const tokens = [...new Set(jdText.split(/[^a-z0-9]+/).filter((w) => w.length > 3))];
+  const matched = tokens.filter((t) => candText.includes(t));
+  let score = 5 + Math.min(4, matched.length);
+  if (cand.experience) score += 1;
+  const clamped = Math.min(10, Math.max(4, score));
+
+  return {
+    score: clamped,
+    justification:
+      matched.length > 0
+        ? `Matched ${matched.slice(0, 3).join(", ")} for ${req?.jobTitle || cand.position || "this role"}.`
+        : `Profile evaluated for ${req?.jobTitle || cand.position || "open role"} (${cand.experience || "experience noted"}).`,
+  };
+}
 
 interface CandidateApplicationsTabProps {
   initialRequisitionId?: string;
@@ -78,10 +133,20 @@ export default function CandidateApplicationsTab({
   // Filters
   const [viewMode, setViewMode] = useState<"grid" | "table">("grid");
   const [search, setSearch] = useState("");
+  const [originFilter, setOriginFilter] = useState<CandidateOrigin>("All");
   const [reqFilter, setReqFilter] = useState<string>(initialRequisitionId || "All");
   const [stageFilter, setStageFilter] = useState<string>("All");
   const [sourceFilter, setSourceFilter] = useState<string>("All");
   const [statusFilter, setStatusFilter] = useState<string>("All");
+
+  // Hunter (AI Hunt & Job Post Form) local candidates
+  const [hunterCandidates, setHunterCandidates] = useState<HunterCandidate[]>([]);
+  const [hunterJobPosts, setHunterJobPosts] = useState<LocalJobPost[]>([]);
+  const [shortlistingHunterId, setShortlistingHunterId] = useState<string | null>(null);
+  const [phonePromptCand, setPhonePromptCand] = useState<HunterCandidate | null>(null);
+  const [phonePromptValue, setPhonePromptValue] = useState("");
+  const [emailPromptValue, setEmailPromptValue] = useState("");
+  const [hunterToast, setHunterToast] = useState<string | null>(null);
 
   // Create/Edit Modal state
   const [isAddOpen, setIsAddOpen] = useState(initialOpenAddModal);
@@ -109,6 +174,11 @@ export default function CandidateApplicationsTab({
   const [formNoticePeriod, setFormNoticePeriod] = useState("Immediate");
   const [formSkills, setFormSkills] = useState("");
   const [formResumeLink, setFormResumeLink] = useState("");
+  const [formResumeFileName, setFormResumeFileName] = useState("");
+  const [formResumeText, setFormResumeText] = useState("");
+  const [parsingResume, setParsingResume] = useState(false);
+  const [uploadingCardId, setUploadingCardId] = useState<string | null>(null);
+  const [resumePreviewCand, setResumePreviewCand] = useState<HunterCandidate | null>(null);
   const [formNotes, setFormNotes] = useState("");
   const [formBrand, setFormBrand] = useState<"ahl" | "alchamae">("ahl");
   const [formStage, setFormStage] = useState<string>("Application Received");
@@ -141,15 +211,25 @@ export default function CandidateApplicationsTab({
     }
   };
 
-  // Load Candidates
+  // Load Candidates (FMS + AI Hunt + Job Post Form)
   const fetchCandidates = async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
     setError(null);
 
     try {
-      const res = await fetch(isRefresh ? "/api/recruitment/candidates-fms?refresh=true" : "/api/recruitment/candidates-fms");
-      const json = await res.json();
+      const [fmsRes, hunterRes] = await Promise.all([
+        fetch(isRefresh ? "/api/recruitment/candidates-fms?refresh=true" : "/api/recruitment/candidates-fms"),
+        fetch("/api/recruitment/hunter", { cache: "no-store" }),
+      ]);
+      const json = await fmsRes.json();
+      const hunterJson = await hunterRes.json().catch(() => null);
+
+      if (hunterJson?.success && hunterJson.data) {
+        setHunterCandidates(hunterJson.data.candidates || []);
+        setHunterJobPosts(hunterJson.data.jobPosts || []);
+      }
+
       if (json.success && json.data) {
         setCandidates(json.data.candidates || []);
       } else {
@@ -166,6 +246,13 @@ export default function CandidateApplicationsTab({
   useEffect(() => {
     fetchCandidates();
     fetchRequisitions();
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        fetchCandidates(true);
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => document.removeEventListener("visibilitychange", handleVisibility);
   }, []);
 
   // When formReqId changes, auto-populate role and brand
@@ -183,6 +270,7 @@ export default function CandidateApplicationsTab({
 
   // Filter candidates
   const filtered = candidates.filter((c) => {
+    if (originFilter !== "All" && detectFmsOrigin(c) !== originFilter) return false;
     if (reqFilter !== "All" && c.requisitionId !== reqFilter) return false;
     if (stageFilter !== "All") {
       const matchFilter =
@@ -206,6 +294,11 @@ export default function CandidateApplicationsTab({
       if (!match) return false;
     }
     return true;
+  }).sort((a, b) => {
+    const aIsHunt = detectFmsOrigin(a) === "AI Hunt" ? 1 : 0;
+    const bIsHunt = detectFmsOrigin(b) === "AI Hunt" ? 1 : 0;
+    if (aIsHunt !== bIsHunt) return aIsHunt - bIsHunt;
+    return getCandidateScore(b, requisitions).score - getCandidateScore(a, requisitions).score;
   });
 
   // KPI Calculations
@@ -215,6 +308,137 @@ export default function CandidateApplicationsTab({
     (c) => c.id.startsWith("APP-") || c.status.toLowerCase() === "inbound"
   ).length;
   const linkedCount = candidates.filter((c) => Boolean(c.requisitionId)).length;
+
+  const openResumeInTab = (resumeLink: string, _fileName?: string) => {
+    if (!resumeLink) return;
+    if (resumeLink.startsWith("data:")) {
+      try {
+        const base64Part = resumeLink.split(",")[1] || "";
+        const byteStr = atob(base64Part);
+        const ab = new ArrayBuffer(byteStr.length);
+        const ia = new Uint8Array(ab);
+        for (let i = 0; i < byteStr.length; i++) ia[i] = byteStr.charCodeAt(i);
+        const blob = new Blob([ab], { type: "application/pdf" });
+        const url = URL.createObjectURL(blob);
+        window.open(url, "_blank", "noopener,noreferrer");
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      } catch {
+        showHunterToast("Could not open PDF data. Try re-uploading the PDF resume.");
+      }
+    } else {
+      window.open(resumeLink, "_blank", "noopener,noreferrer");
+    }
+  };
+
+  const handleResumeFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setParsingResume(true);
+    setSubmitError("");
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch("/api/recruitment/parse-resume", {
+        method: "POST",
+        body: fd,
+      });
+      const json = await res.json();
+      if (!json.success || !json.data) {
+        throw new Error(json.message || "Could not parse PDF resume.");
+      }
+      setFormResumeFileName(json.data.fileName || file.name);
+      setFormResumeText(json.data.text || "");
+      setFormResumeLink(json.data.fileUrl || "");
+      showHunterToast(`Resume uploaded: ${json.data.fileName || file.name}`);
+    } catch (err: any) {
+      setSubmitError(err?.message || "Failed to parse resume PDF.");
+    } finally {
+      setParsingResume(false);
+      e.target.value = "";
+    }
+  };
+
+  const handleCardHunterResumeUpload = async (
+    cand: HunterCandidate,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingCardId(cand.id);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch("/api/recruitment/parse-resume", {
+        method: "POST",
+        body: fd,
+      });
+      const json = await res.json();
+      if (!json.success || !json.data) {
+        throw new Error(json.message || "Could not parse PDF resume.");
+      }
+      await handleUpdateHunterContact(cand.id, {
+        resumeLink: json.data.fileUrl || "",
+        resumeFileName: json.data.fileName || file.name,
+        resumeText: json.data.text || "",
+      });
+      showHunterToast(`Resume saved for ${cand.name}: ${json.data.fileName || file.name}`);
+    } catch (err: any) {
+      showHunterToast(err?.message || "Failed to upload PDF resume.");
+    } finally {
+      setUploadingCardId(null);
+      e.target.value = "";
+    }
+  };
+
+  const handleFmsResumeUpload = async (
+    cand: FmsCandidate,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingCardId(cand.id);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch("/api/recruitment/parse-resume", {
+        method: "POST",
+        body: fd,
+      });
+      const json = await res.json();
+      if (!json.success || !json.data) {
+        throw new Error(json.message || "Could not parse PDF resume.");
+      }
+      const fileName = json.data.fileName || file.name;
+      const resumeTag = `[Resume File: ${fileName}]`;
+      const updatedNotes = (cand.notes || "").includes(resumeTag)
+        ? cand.notes
+        : `${cand.notes ? `${cand.notes}\n` : ""}${resumeTag}`;
+      const patchRes = await fetch("/api/recruitment/candidates-fms", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: cand.id,
+          updates: {
+            resumeLink: json.data.fileUrl || cand.resumeLink || "",
+            notes: updatedNotes,
+          },
+        }),
+      });
+      const patchJson = await patchRes.json();
+      if (patchJson.success && patchJson.data) {
+        setCandidates((prev) => prev.map((c) => (c.id === cand.id ? patchJson.data : c)));
+        if (selectedCandidate && selectedCandidate.id === cand.id) {
+          setSelectedCandidate(patchJson.data);
+        }
+        showHunterToast(`Resume saved for ${cand.fullName}: ${fileName}`);
+      }
+    } catch (err: any) {
+      showHunterToast(err?.message || "Failed to upload PDF resume.");
+    } finally {
+      setUploadingCardId(null);
+      e.target.value = "";
+    }
+  };
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -253,7 +477,10 @@ export default function CandidateApplicationsTab({
           noticePeriod: formNoticePeriod.trim() || undefined,
           skills: formSkills.trim() || undefined,
           resumeLink: formResumeLink.trim() || undefined,
-          notes: formNotes.trim() || undefined,
+          notes:
+            formResumeFileName && !(formNotes || "").includes(`[Resume File: ${formResumeFileName}]`)
+              ? `${formNotes.trim() ? `${formNotes.trim()}\n` : ""}[Resume File: ${formResumeFileName}]`
+              : formNotes.trim() || undefined,
           brand: formBrand,
           currentStage: formStage,
           status: formStatus,
@@ -281,7 +508,42 @@ export default function CandidateApplicationsTab({
           setSubmitError(json.message || "Failed to update candidate");
         }
       } else {
-        // Add new candidate
+        // Add new candidate (auto-scored locally via Hunter API)
+        let manualScoreNote = formNotes.trim();
+        try {
+          const reqObj = requisitions.find((r) => r.id === formReqId);
+          const scoreRes = await fetch("/api/recruitment/hunter", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "add-manual",
+              name: formName.trim(),
+              phone: formPhone.trim(),
+              email: formEmail.trim(),
+              experience: formExperience.trim(),
+              skills: `${formPosition.trim()} ${formSkills.trim()}`.trim(),
+              location: formCurrentLoc.trim(),
+              requisitionId: formReqId,
+              jdContext: reqObj ? `${reqObj.jobTitle} ${reqObj.department} ${reqObj.notes || ""}` : formPosition.trim(),
+              resumeLink: formResumeLink.trim() || undefined,
+              resumeFileName: formResumeFileName || undefined,
+              resumeText: formResumeText || undefined,
+            }),
+          });
+          const scoreJson = await scoreRes.json();
+          if (scoreJson?.success && scoreJson.data) {
+            const prefix = `[Manual Add · AI Score ${scoreJson.data.score}/10] ${scoreJson.data.justification}`;
+            manualScoreNote = manualScoreNote ? `${prefix}\n${manualScoreNote}` : prefix;
+          }
+        } catch {
+          // Non-blocking if local scoring fails
+        }
+
+        if (formResumeFileName) {
+          const resumeTag = `[Resume File: ${formResumeFileName}]${formResumeText ? ` ${formResumeText.slice(0, 350).replace(/\s+/g, " ").trim()}` : ""}`;
+          manualScoreNote = manualScoreNote ? `${manualScoreNote}\n${resumeTag}` : resumeTag;
+        }
+
         const res = await fetch("/api/recruitment/candidates-fms", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -301,7 +563,7 @@ export default function CandidateApplicationsTab({
             noticePeriod: formNoticePeriod.trim() || undefined,
             skills: formSkills.trim() || undefined,
             resumeLink: formResumeLink.trim() || undefined,
-            notes: formNotes.trim() || undefined,
+            notes: manualScoreNote || undefined,
             brand: formBrand,
           }),
         });
@@ -339,6 +601,8 @@ export default function CandidateApplicationsTab({
     setFormNoticePeriod(cand.noticePeriod || "Immediate");
     setFormSkills(cand.skills || "");
     setFormResumeLink(cand.resumeLink || "");
+    setFormResumeFileName("");
+    setFormResumeText("");
     setFormNotes(cand.notes || "");
     setFormBrand((cand.brand as any) || "ahl");
     setFormStage(cand.currentStage || "Application Received");
@@ -349,6 +613,9 @@ export default function CandidateApplicationsTab({
 
   const resetForm = () => {
     setEditingCandidateId(null);
+    setFormResumeFileName("");
+    setFormResumeText("");
+    setParsingResume(false);
     setFormName("");
     setFormPhone("");
     setFormEmail("");
@@ -371,6 +638,134 @@ export default function CandidateApplicationsTab({
     if (!rawDigits) return "#";
     const text = `Hi ${cand.fullName}! 👋\n\nThank you for your interest in joining American Hairline.\n\nPlease fill out your candidate application form before your Pre-Screening begins:\n🔗 https://candidate-application-form-seven.vercel.app/\n\nThis helps us understand your profile better.\n– AHL HR Team`;
     return `https://wa.me/91${rawDigits}?text=${encodeURIComponent(text)}`;
+  };
+
+  const showHunterToast = (msg: string) => {
+    setHunterToast(msg);
+    setTimeout(() => setHunterToast(null), 3500);
+  };
+
+  const pendingHunterCandidates = hunterCandidates.filter(
+    (c) => c.status !== "Dismissed" && c.status !== "Shortlisted to FMS" && c.source !== "Manual"
+  );
+
+  const aiHuntCount =
+    pendingHunterCandidates.filter((c) => c.source === "AI Hunt").length +
+    candidates.filter((c) => detectFmsOrigin(c) === "AI Hunt").length;
+  const jobPostCount =
+    pendingHunterCandidates.filter((c) => c.source === "Job Post").length +
+    candidates.filter((c) => detectFmsOrigin(c) === "Job Post Form").length;
+  const manualAddCount = candidates.filter((c) => detectFmsOrigin(c) === "Manual Add").length;
+
+  const filteredHunterList = pendingHunterCandidates.filter((c) => {
+    const mappedOrigin: CandidateOrigin = c.source === "AI Hunt" ? "AI Hunt" : "Job Post Form";
+    if (originFilter !== "All" && mappedOrigin !== originFilter) return false;
+    if (search.trim()) {
+      const q = search.toLowerCase();
+      return (
+        c.name.toLowerCase().includes(q) ||
+        c.category.toLowerCase().includes(q) ||
+        c.justification.toLowerCase().includes(q) ||
+        (c.email && c.email.toLowerCase().includes(q)) ||
+        (c.phone && c.phone.includes(q))
+      );
+    }
+    return true;
+  }).sort((a, b) => {
+    const aIsHunt = a.source === "AI Hunt" ? 1 : 0;
+    const bIsHunt = b.source === "AI Hunt" ? 1 : 0;
+    if (aIsHunt !== bIsHunt) return aIsHunt - bIsHunt;
+    return b.score - a.score;
+  });
+
+  const jobPostHunterList = filteredHunterList.filter((c) => c.source !== "AI Hunt");
+  const aiHuntList = filteredHunterList.filter((c) => c.source === "AI Hunt");
+
+  const handleUpdateHunterContact = async (id: string, updates: Partial<HunterCandidate>) => {
+    setHunterCandidates((prev) => prev.map((c) => (c.id === id ? { ...c, ...updates } : c)));
+    await fetch("/api/recruitment/hunter", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "update-candidate", id, ...updates }),
+    });
+  };
+
+  const handleCopyHunterInvite = (cand: HunterCandidate) => {
+    const firstName = cand.name.split(" ")[0] || cand.name;
+    const originUrl = typeof window !== "undefined" ? window.location.origin : "";
+    const latestPost = hunterJobPosts[0];
+    const applyLink = latestPost ? `${originUrl}${latestPost.applicationFormLink}` : `${originUrl}/recruitment`;
+    const roleName = latestPost?.jobTitle || cand.category || "our open role";
+    const msg = `Hi ${firstName}, I'm with the HR team at American Hairline. Your background in ${cand.category} stood out for ${roleName}. If you're open to exploring, please share your contact details & resume in 30 seconds here: ${applyLink}`;
+
+    navigator.clipboard?.writeText(msg);
+    showHunterToast(`Copied LinkedIn invite for ${firstName}! Paste & send in LinkedIn.`);
+    if (cand.profileLink) {
+      window.open(cand.profileLink, "_blank", "noopener,noreferrer");
+    }
+    if (!cand.status) {
+      handleUpdateHunterContact(cand.id, { status: "To Contact" });
+    }
+  };
+
+  const handlePromoteHunterToFms = async (
+    cand: HunterCandidate,
+    overridePhone?: string,
+    overrideEmail?: string
+  ) => {
+    const phoneToUse = (overridePhone ?? cand.phone ?? "").trim();
+    const emailToUse = (overrideEmail ?? cand.email ?? "").trim();
+
+    if (!phoneToUse) {
+      setPhonePromptCand(cand);
+      setPhonePromptValue("");
+      setEmailPromptValue(cand.email || "");
+      return;
+    }
+
+    const reqId = cand.requisitionId || (reqFilter !== "All" ? reqFilter : requisitions[0]?.id);
+    if (!reqId) {
+      showHunterToast("Please select or create an open Job Requisition first.");
+      return;
+    }
+    const reqObj = requisitions.find((r) => r.id === reqId);
+    setShortlistingHunterId(cand.id);
+    try {
+      const originLabel = cand.source === "AI Hunt" ? "AI Hunt" : "Job Post Form";
+      const fmsSource = cand.source === "AI Hunt" ? "LinkedIn" : "Job Portal";
+      const res = await fetch("/api/recruitment/candidates-fms", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fullName: cand.name,
+          phone: phoneToUse,
+          email: emailToUse,
+          requisitionId: reqId,
+          position: reqObj?.jobTitle || cand.category,
+          source: fmsSource,
+          currentLocation: reqObj?.location || "Mumbai",
+          resumeLink: cand.resumeLink || cand.profileLink,
+          notes: `[${originLabel} · AI Score ${cand.score}/10] ${cand.justification}${cand.resumeFileName ? ` · [Resume File: ${cand.resumeFileName}]` : ""}${cand.profileLink ? ` · LinkedIn: ${cand.profileLink}` : ""}`,
+          brand: reqObj?.brand || "ahl",
+        }),
+      });
+      const json = await res.json();
+      if (!json.success) throw new Error(json.message);
+
+      await handleUpdateHunterContact(cand.id, {
+        phone: phoneToUse,
+        email: emailToUse,
+        status: "Shortlisted to FMS",
+        fmsCandidateId: json.data?.id,
+      });
+      setCandidates((prev) => [json.data, ...prev]);
+      setPhonePromptCand(null);
+      showHunterToast(`${cand.name} moved to Pipeline FMS (Application Received)!`);
+    } catch (err: any) {
+      showHunterToast(err?.message || "Could not move candidate to Pipeline FMS.");
+    } finally {
+      setShortlistingHunterId(null);
+    }
   };
 
   return (
@@ -464,6 +859,48 @@ export default function CandidateApplicationsTab({
           <div className="mt-3 text-2xl font-bold text-navy">{linkedCount}</div>
           <div className="mt-1 text-xs text-muted">Mapped to active job openings</div>
         </div>
+      </div>
+
+      {/* ────────────────────────────────────────────────────────── */}
+      {/* 3-SOURCE DISTINCTION BAR (AI HUNT · JOB POST · MANUAL ADD) */}
+      {/* ────────────────────────────────────────────────────────── */}
+      <div className="bg-surface rounded-xl p-3 border border-borderline shadow-card flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-bold uppercase text-muted mr-1">Candidate Source:</span>
+          {(
+            [
+              { id: "All", label: "All 3 Sources", count: totalCount + pendingHunterCandidates.length },
+              { id: "Job Post Form", label: "Job Post Form", count: jobPostCount },
+              { id: "Manual Add", label: "Manual Add", count: manualAddCount },
+              { id: "AI Hunt", label: "AI Hunt", count: aiHuntCount },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setOriginFilter(item.id)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer flex items-center gap-1.5 ${
+                originFilter === item.id
+                  ? "bg-primary text-white border-primary"
+                  : "bg-canvas border-borderline text-navy hover:border-primary"
+              }`}
+            >
+              <span>{item.label}</span>
+              <span
+                className={`text-[10px] px-1.5 rounded-full ${
+                  originFilter === item.id ? "bg-white/20 text-white" : "bg-slate-200 text-slate-700"
+                }`}
+              >
+                {item.count}
+              </span>
+            </button>
+          ))}
+        </div>
+        {hunterToast && (
+          <span className="text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-lg">
+            {hunterToast}
+          </span>
+        )}
       </div>
 
       {/* ────────────────────────────────────────────────────────── */}
@@ -619,9 +1056,213 @@ export default function CandidateApplicationsTab({
       )}
 
       {/* ────────────────────────────────────────────────────────── */}
+      {/* JOB POST FORM CANDIDATES (SHOWN FIRST BEFORE AI HUNT)      */}
+      {/* ────────────────────────────────────────────────────────── */}
+      {!loading && !error && jobPostHunterList.length > 0 && (
+        <div className="bg-surface rounded-xl border border-borderline p-4 shadow-card space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-borderline">
+            <div>
+              <h3 className="text-sm font-bold text-navy">
+                Job Post Form Applications ({jobPostHunterList.length})
+              </h3>
+              <p className="text-[11px] text-muted">
+                Direct applicants from your Job Post form with uploaded resumes. Review here or click <strong>Move to Pipeline FMS</strong> to advance them.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {jobPostHunterList.map((hc) => {
+              const originLabel: Exclude<CandidateOrigin, "All"> =
+                hc.source === "AI Hunt" ? "AI Hunt" : "Job Post Form";
+              const hasPhone = Boolean(hc.phone && hc.phone.trim());
+              const hasEmail = Boolean(hc.email && hc.email.trim());
+
+              return (
+                <div
+                  key={hc.id}
+                  className="rounded-xl border border-borderline bg-canvas/40 p-3.5 flex flex-col justify-between gap-2.5"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={`px-2 py-0.5 rounded border text-[10px] font-bold ${originBadgeClass(originLabel)}`}>
+                          {originLabel}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-medium">
+                          {hc.category}
+                        </span>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded border text-xs font-bold ${
+                          hc.score >= 8
+                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                            : hc.score >= 6
+                            ? "bg-amber-50 text-amber-700 border-amber-200"
+                            : "bg-slate-100 text-slate-600 border-slate-200"
+                        }`}
+                      >
+                        {hc.score}/10
+                      </span>
+                    </div>
+
+                    <h4 className="text-sm font-bold text-navy">{hc.name}</h4>
+                    <p className="text-[11px] text-navy leading-relaxed">{hc.justification}</p>
+
+                    {/* Contact Readiness & Free Outreach */}
+                    <div className="pt-1 space-y-1.5">
+                      {hasPhone || hasEmail ? (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">
+                            ● Contact Ready
+                          </span>
+                          {hasPhone && (
+                            <a
+                              href={`https://wa.me/${hc.phone.replace(/\D/g, "")}?text=${encodeURIComponent(
+                                `Hi ${hc.name.split(" ")[0]}, reaching out from American Hairline HR.`
+                              )}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-semibold"
+                            >
+                              WhatsApp
+                            </a>
+                          )}
+                          {hasEmail && (
+                            <a
+                              href={`mailto:${hc.email}`}
+                              className="px-2 py-0.5 rounded border border-borderline bg-white text-navy text-[10px] font-semibold"
+                            >
+                              Email
+                            </a>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-semibold text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded">
+                            ● LinkedIn Only
+                          </span>
+                          {hc.profileLink && (
+                            <button
+                              type="button"
+                              onClick={() => handleCopyHunterInvite(hc)}
+                              className="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] font-semibold cursor-pointer"
+                            >
+                              Copy Invite &amp; Open LinkedIn ↗
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-2 gap-1">
+                        <input
+                          type="text"
+                          defaultValue={hc.phone}
+                          onBlur={(e) => {
+                            if (e.target.value !== hc.phone) {
+                              handleUpdateHunterContact(hc.id, { phone: e.target.value.trim() });
+                            }
+                          }}
+                          placeholder="Add phone..."
+                          className="px-2 py-1 rounded border border-borderline bg-white text-[10px] text-navy"
+                        />
+                        <input
+                          type="email"
+                          defaultValue={hc.email}
+                          onBlur={(e) => {
+                            if (e.target.value !== hc.email) {
+                              handleUpdateHunterContact(hc.id, { email: e.target.value.trim() });
+                            }
+                          }}
+                          placeholder="Add email..."
+                          className="px-2 py-1 rounded border border-borderline bg-white text-[10px] text-navy"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-borderline flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {hc.profileLink ? (
+                        <a
+                          href={hc.profileLink}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[11px] font-semibold text-primary hover:underline inline-flex items-center gap-1"
+                        >
+                          LinkedIn <ExternalLink className="w-3 h-3" />
+                        </a>
+                      ) : (
+                        <span className="text-[11px] text-muted">Direct Form</span>
+                      )}
+
+                      {hc.resumeText ? (
+                        <button
+                          type="button"
+                          onClick={() => setResumePreviewCand(hc)}
+                          className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded inline-flex items-center gap-1 hover:bg-emerald-100 cursor-pointer"
+                          title={hc.resumeFileName || "View Parsed Resume"}
+                        >
+                          <FileText className="w-3 h-3" />
+                          <span>{hc.resumeFileName ? "Resume PDF" : "Resume"}</span>
+                        </button>
+                      ) : hc.resumeLink ? (
+                        <button
+                          type="button"
+                          onClick={() => openResumeInTab(hc.resumeLink!, hc.resumeFileName)}
+                          className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded inline-flex items-center gap-1 hover:bg-indigo-100 cursor-pointer"
+                          title={hc.resumeFileName || "Open Resume"}
+                        >
+                          <FileText className="w-3 h-3" />
+                          <span>{hc.resumeFileName ? "Resume File" : "Resume"}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setResumePreviewCand(hc)}
+                          className="text-[11px] font-semibold text-slate-600 bg-slate-50 border border-slate-200 px-2 py-0.5 rounded inline-flex items-center gap-1 hover:bg-slate-100 cursor-pointer"
+                        >
+                          <FileText className="w-3 h-3" />
+                          <span>{hc.resumeFileName || "Profile CV"}</span>
+                        </button>
+                      )}
+
+                      <label className="text-[11px] font-semibold text-primary bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded inline-flex items-center gap-1 hover:bg-indigo-100 cursor-pointer">
+                        {uploadingCardId === hc.id ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Upload className="w-3 h-3" />
+                        )}
+                        <span>{uploadingCardId === hc.id ? "Saving..." : hc.resumeText ? "Replace PDF" : "Upload Resume"}</span>
+                        <input
+                          type="file"
+                          accept=".pdf,application/pdf"
+                          disabled={uploadingCardId === hc.id}
+                          onChange={(e) => handleCardHunterResumeUpload(hc, e)}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={shortlistingHunterId === hc.id}
+                      onClick={() => handlePromoteHunterToFms(hc)}
+                      className="px-2.5 py-1 rounded-lg bg-primary text-white text-[11px] font-semibold hover:bg-primary/95 cursor-pointer disabled:opacity-60"
+                    >
+                      {shortlistingHunterId === hc.id ? "Moving…" : "Move to Pipeline FMS →"}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* ────────────────────────────────────────────────────────── */}
       {/* EMPTY STATE */}
       {/* ────────────────────────────────────────────────────────── */}
-      {!loading && !error && filtered.length === 0 && (
+      {!loading && !error && filtered.length === 0 && filteredHunterList.length === 0 && (
         <div className="bg-surface rounded-xl p-12 border border-borderline shadow-card text-center">
           <Users className="w-10 h-10 text-muted mx-auto mb-3" />
           <h3 className="text-base font-bold text-navy">No Candidates Found</h3>
@@ -651,7 +1292,135 @@ export default function CandidateApplicationsTab({
             const isDropped = cand.status.toLowerCase() === "dropped";
             const reqMatch = requisitions.find((r) => r.id === cand.requisitionId);
 
-            return (
+            const showHunterToast = (msg: string) => {
+    setHunterToast(msg);
+    setTimeout(() => setHunterToast(null), 3500);
+  };
+
+  const pendingHunterCandidates = hunterCandidates.filter(
+    (c) => c.status !== "Dismissed" && c.status !== "Shortlisted to FMS" && c.source !== "Manual"
+  );
+
+  const aiHuntCount =
+    pendingHunterCandidates.filter((c) => c.source === "AI Hunt").length +
+    candidates.filter((c) => detectFmsOrigin(c) === "AI Hunt").length;
+  const jobPostCount =
+    pendingHunterCandidates.filter((c) => c.source === "Job Post").length +
+    candidates.filter((c) => detectFmsOrigin(c) === "Job Post Form").length;
+  const manualAddCount = candidates.filter((c) => detectFmsOrigin(c) === "Manual Add").length;
+
+  const filteredHunterList = pendingHunterCandidates.filter((c) => {
+    const mappedOrigin: CandidateOrigin = c.source === "AI Hunt" ? "AI Hunt" : "Job Post Form";
+    if (originFilter !== "All" && mappedOrigin !== originFilter) return false;
+    if (search.trim()) {
+      const q = search.toLowerCase();
+      return (
+        c.name.toLowerCase().includes(q) ||
+        c.category.toLowerCase().includes(q) ||
+        c.justification.toLowerCase().includes(q) ||
+        (c.email && c.email.toLowerCase().includes(q)) ||
+        (c.phone && c.phone.includes(q))
+      );
+    }
+    return true;
+  }).sort((a, b) => {
+    const aIsHunt = a.source === "AI Hunt" ? 1 : 0;
+    const bIsHunt = b.source === "AI Hunt" ? 1 : 0;
+    if (aIsHunt !== bIsHunt) return aIsHunt - bIsHunt;
+    return b.score - a.score;
+  });
+
+  const jobPostHunterList = filteredHunterList.filter((c) => c.source !== "AI Hunt");
+  const aiHuntList = filteredHunterList.filter((c) => c.source === "AI Hunt");
+
+  const handleUpdateHunterContact = async (id: string, updates: Partial<HunterCandidate>) => {
+    setHunterCandidates((prev) => prev.map((c) => (c.id === id ? { ...c, ...updates } : c)));
+    await fetch("/api/recruitment/hunter", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "update-candidate", id, ...updates }),
+    });
+  };
+
+  const handleCopyHunterInvite = (cand: HunterCandidate) => {
+    const firstName = cand.name.split(" ")[0] || cand.name;
+    const originUrl = typeof window !== "undefined" ? window.location.origin : "";
+    const latestPost = hunterJobPosts[0];
+    const applyLink = latestPost ? `${originUrl}${latestPost.applicationFormLink}` : `${originUrl}/recruitment`;
+    const roleName = latestPost?.jobTitle || cand.category || "our open role";
+    const msg = `Hi ${firstName}, I'm with the HR team at American Hairline. Your background in ${cand.category} stood out for ${roleName}. If you're open to exploring, please share your contact details & resume in 30 seconds here: ${applyLink}`;
+
+    navigator.clipboard?.writeText(msg);
+    showHunterToast(`Copied LinkedIn invite for ${firstName}! Paste & send in LinkedIn.`);
+    if (cand.profileLink) {
+      window.open(cand.profileLink, "_blank", "noopener,noreferrer");
+    }
+    if (!cand.status) {
+      handleUpdateHunterContact(cand.id, { status: "To Contact" });
+    }
+  };
+
+  const handlePromoteHunterToFms = async (
+    cand: HunterCandidate,
+    overridePhone?: string,
+    overrideEmail?: string
+  ) => {
+    const phoneToUse = (overridePhone ?? cand.phone ?? "").trim();
+    const emailToUse = (overrideEmail ?? cand.email ?? "").trim();
+
+    if (!phoneToUse) {
+      setPhonePromptCand(cand);
+      setPhonePromptValue("");
+      setEmailPromptValue(cand.email || "");
+      return;
+    }
+
+    const reqId = cand.requisitionId || (reqFilter !== "All" ? reqFilter : requisitions[0]?.id);
+    if (!reqId) {
+      showHunterToast("Please select or create an open Job Requisition first.");
+      return;
+    }
+    const reqObj = requisitions.find((r) => r.id === reqId);
+    setShortlistingHunterId(cand.id);
+    try {
+      const originLabel = cand.source === "AI Hunt" ? "AI Hunt" : "Job Post Form";
+      const fmsSource = cand.source === "AI Hunt" ? "LinkedIn" : "Job Portal";
+      const res = await fetch("/api/recruitment/candidates-fms", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fullName: cand.name,
+          phone: phoneToUse,
+          email: emailToUse,
+          requisitionId: reqId,
+          position: reqObj?.jobTitle || cand.category,
+          source: fmsSource,
+          currentLocation: reqObj?.location || "Mumbai",
+          resumeLink: cand.resumeLink || cand.profileLink,
+          notes: `[${originLabel} · AI Score ${cand.score}/10] ${cand.justification}${cand.resumeFileName ? ` · [Resume File: ${cand.resumeFileName}]` : ""}${cand.profileLink ? ` · LinkedIn: ${cand.profileLink}` : ""}`,
+          brand: reqObj?.brand || "ahl",
+        }),
+      });
+      const json = await res.json();
+      if (!json.success) throw new Error(json.message);
+
+      await handleUpdateHunterContact(cand.id, {
+        phone: phoneToUse,
+        email: emailToUse,
+        status: "Shortlisted to FMS",
+        fmsCandidateId: json.data?.id,
+      });
+      setCandidates((prev) => [json.data, ...prev]);
+      setPhonePromptCand(null);
+      showHunterToast(`${cand.name} moved to Pipeline FMS (Application Received)!`);
+    } catch (err: any) {
+      showHunterToast(err?.message || "Could not move candidate to Pipeline FMS.");
+    } finally {
+      setShortlistingHunterId(null);
+    }
+  };
+
+  return (
               <div
                 key={cand.id}
                 className="bg-surface rounded-xl border border-borderline p-5 shadow-card hover:shadow-md transition-all flex flex-col justify-between group"
@@ -675,17 +1444,40 @@ export default function CandidateApplicationsTab({
                     </div>
 
                     {/* Status Badge */}
-                    <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded ${
-                        isArchived || isDropped
-                          ? "bg-rose-50 text-rose-700 border border-rose-200"
-                          : isApp
-                          ? "bg-amber-50 text-amber-700 border border-amber-200"
-                          : "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                      }`}
-                    >
-                      {cand.status}
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {(() => {
+                        const { score } = getCandidateScore(cand, requisitions);
+                        const scoreTone =
+                          score >= 8
+                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                            : score >= 6
+                            ? "bg-amber-50 text-amber-700 border-amber-200"
+                            : "bg-slate-100 text-slate-600 border-slate-200";
+                        return (
+                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded border ${scoreTone}`}>
+                            {score}/10
+                          </span>
+                        );
+                      })()}
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded border ${originBadgeClass(
+                          detectFmsOrigin(cand)
+                        )}`}
+                      >
+                        {detectFmsOrigin(cand)}
+                      </span>
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded ${
+                          isArchived || isDropped
+                            ? "bg-rose-50 text-rose-700 border border-rose-200"
+                            : isApp
+                            ? "bg-amber-50 text-amber-700 border border-amber-200"
+                            : "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                        }`}
+                      >
+                        {cand.status}
+                      </span>
+                    </div>
                   </div>
 
                   {/* Candidate Full Name & Role */}
@@ -695,6 +1487,9 @@ export default function CandidateApplicationsTab({
                   <div className="text-xs font-medium text-slate-700 mt-0.5">
                     {cand.position || "Applicant"}
                   </div>
+                  <p className="text-[11px] text-muted mt-1 line-clamp-2">
+                    {getCandidateScore(cand, requisitions).justification}
+                  </p>
 
                   {/* Requisition Link Pill */}
                   <div className="mt-2.5">
@@ -775,16 +1570,37 @@ export default function CandidateApplicationsTab({
                       </>
                     )}
                     {cand.resumeLink && (
-                      <a
-                        href={cand.resumeLink}
-                        target="_blank"
-                        rel="noreferrer"
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openResumeInTab(
+                            cand.resumeLink!,
+                            cand.notes?.match(/\[Resume File:\s*([^\]]+)\]/)?.[1]
+                          )
+                        }
                         title="View Resume / CV"
                         className="p-1.5 rounded-lg bg-indigo-50 text-primary hover:bg-indigo-100 transition-colors cursor-pointer"
                       >
                         <FileText className="w-3.5 h-3.5" />
-                      </a>
+                      </button>
                     )}
+                    <label
+                      title="Upload PDF Resume"
+                      className="p-1.5 rounded-lg bg-slate-100 text-navy hover:bg-indigo-50 hover:text-primary transition-colors cursor-pointer"
+                    >
+                      {uploadingCardId === cand.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5" />
+                      )}
+                      <input
+                        type="file"
+                        accept=".pdf,application/pdf"
+                        disabled={uploadingCardId === cand.id}
+                        onChange={(e) => handleFmsResumeUpload(cand, e)}
+                        className="hidden"
+                      />
+                    </label>
                   </div>
 
                   <div className="flex items-center gap-2">
@@ -903,6 +1719,208 @@ export default function CandidateApplicationsTab({
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* ────────────────────────────────────────────────────────── */}
+      {/* AI HUNT CANDIDATES (SHOWN LAST WHEN ALL 3 SOURCES SELECTED) */}
+      {/* ────────────────────────────────────────────────────────── */}
+      {!loading && !error && aiHuntList.length > 0 && (
+        <div className="bg-surface rounded-xl border border-borderline p-4 shadow-card space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-borderline">
+            <div>
+              <h3 className="text-sm font-bold text-navy">
+                AI Hunt Sourced Candidates ({aiHuntList.length})
+              </h3>
+              <p className="text-[11px] text-muted">
+                Passively sourced profiles from AI Hunt. Review or click <strong>Move to Pipeline FMS</strong> whenever you want to advance someone.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {aiHuntList.map((hc) => {
+              const originLabel: Exclude<CandidateOrigin, "All"> = "AI Hunt";
+              const hasPhone = Boolean(hc.phone && hc.phone.trim());
+              const hasEmail = Boolean(hc.email && hc.email.trim());
+
+              return (
+                <div
+                  key={hc.id}
+                  className="rounded-xl border border-borderline bg-canvas/40 p-3.5 flex flex-col justify-between gap-2.5"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={`px-2 py-0.5 rounded border text-[10px] font-bold ${originBadgeClass(originLabel)}`}>
+                          {originLabel}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-medium">
+                          {hc.category}
+                        </span>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded border text-xs font-bold ${
+                          hc.score >= 8
+                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                            : hc.score >= 6
+                            ? "bg-amber-50 text-amber-700 border-amber-200"
+                            : "bg-slate-100 text-slate-600 border-slate-200"
+                        }`}
+                      >
+                        {hc.score}/10
+                      </span>
+                    </div>
+
+                    <h4 className="text-sm font-bold text-navy">{hc.name}</h4>
+                    <p className="text-[11px] text-navy leading-relaxed">{hc.justification}</p>
+
+                    <div className="pt-1 space-y-1.5">
+                      {hasPhone || hasEmail ? (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">
+                            ● Contact Ready
+                          </span>
+                          {hasPhone && (
+                            <a
+                              href={`https://wa.me/${hc.phone.replace(/\D/g, "")}?text=${encodeURIComponent(
+                                `Hi ${hc.name.split(" ")[0]}, reaching out from American Hairline HR.`
+                              )}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-semibold"
+                            >
+                              WhatsApp
+                            </a>
+                          )}
+                          {hasEmail && (
+                            <a
+                              href={`mailto:${hc.email}`}
+                              className="px-2 py-0.5 rounded border border-borderline bg-white text-navy text-[10px] font-semibold"
+                            >
+                              Email
+                            </a>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-semibold text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded">
+                            ● LinkedIn Only
+                          </span>
+                          {hc.profileLink && (
+                            <button
+                              type="button"
+                              onClick={() => handleCopyHunterInvite(hc)}
+                              className="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] font-semibold cursor-pointer"
+                            >
+                              Copy Invite &amp; Open LinkedIn ↗
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-2 gap-1">
+                        <input
+                          type="text"
+                          defaultValue={hc.phone}
+                          onBlur={(e) => {
+                            if (e.target.value !== hc.phone) {
+                              handleUpdateHunterContact(hc.id, { phone: e.target.value.trim() });
+                            }
+                          }}
+                          placeholder="Add phone..."
+                          className="px-2 py-1 rounded border border-borderline bg-white text-[10px] text-navy"
+                        />
+                        <input
+                          type="email"
+                          defaultValue={hc.email}
+                          onBlur={(e) => {
+                            if (e.target.value !== hc.email) {
+                              handleUpdateHunterContact(hc.id, { email: e.target.value.trim() });
+                            }
+                          }}
+                          placeholder="Add email..."
+                          className="px-2 py-1 rounded border border-borderline bg-white text-[10px] text-navy"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-borderline flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {hc.profileLink ? (
+                        <a
+                          href={hc.profileLink}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[11px] font-semibold text-primary hover:underline inline-flex items-center gap-1"
+                        >
+                          LinkedIn <ExternalLink className="w-3 h-3" />
+                        </a>
+                      ) : (
+                        <span className="text-[11px] text-muted">Direct Form</span>
+                      )}
+
+                      {hc.resumeText ? (
+                        <button
+                          type="button"
+                          onClick={() => setResumePreviewCand(hc)}
+                          className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded inline-flex items-center gap-1 hover:bg-emerald-100 cursor-pointer"
+                          title={hc.resumeFileName || "View Parsed Resume"}
+                        >
+                          <FileText className="w-3 h-3" />
+                          <span>{hc.resumeFileName ? "Resume PDF" : "Resume"}</span>
+                        </button>
+                      ) : hc.resumeLink ? (
+                        <button
+                          type="button"
+                          onClick={() => openResumeInTab(hc.resumeLink!, hc.resumeFileName)}
+                          className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded inline-flex items-center gap-1 hover:bg-indigo-100 cursor-pointer"
+                          title={hc.resumeFileName || "Open Resume"}
+                        >
+                          <FileText className="w-3 h-3" />
+                          <span>{hc.resumeFileName ? "Resume File" : "Resume"}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setResumePreviewCand(hc)}
+                          className="text-[11px] font-semibold text-slate-600 bg-slate-50 border border-slate-200 px-2 py-0.5 rounded inline-flex items-center gap-1 hover:bg-slate-100 cursor-pointer"
+                        >
+                          <FileText className="w-3 h-3" />
+                          <span>{hc.resumeFileName || "Profile CV"}</span>
+                        </button>
+                      )}
+
+                      <label className="text-[11px] font-semibold text-primary bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded inline-flex items-center gap-1 hover:bg-indigo-100 cursor-pointer">
+                        {uploadingCardId === hc.id ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Upload className="w-3 h-3" />
+                        )}
+                        <span>{uploadingCardId === hc.id ? "Saving..." : hc.resumeText ? "Replace PDF" : "Upload Resume"}</span>
+                        <input
+                          type="file"
+                          accept=".pdf,application/pdf"
+                          disabled={uploadingCardId === hc.id}
+                          onChange={(e) => handleCardHunterResumeUpload(hc, e)}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={shortlistingHunterId === hc.id}
+                      onClick={() => handlePromoteHunterToFms(hc)}
+                      className="px-2.5 py-1 rounded-lg bg-primary text-white text-[11px] font-semibold hover:bg-primary/95 cursor-pointer disabled:opacity-60"
+                    >
+                      {shortlistingHunterId === hc.id ? "Moving…" : "Move to Pipeline FMS →"}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}
@@ -1033,14 +2051,16 @@ export default function CandidateApplicationsTab({
                     onChange={(e) => handleReqSelect(e.target.value)}
                     className="w-full px-3 py-2 bg-canvas border border-borderline rounded-lg text-navy focus:outline-none focus:ring-1 focus:ring-primary font-medium"
                   >
-                    <option value="">-- Select Active Job Requisition --</option>
-                    {requisitions
-                      .filter((r) => r.status.toLowerCase() === "open" || r.id === formReqId)
-                      .map((r) => (
+                    <option value="">-- Select Job Requisition --</option>
+                    {requisitions.length === 0 ? (
+                      <option value="" disabled>No requisitions found — create one first</option>
+                    ) : (
+                      requisitions.map((r) => (
                         <option key={r.id} value={r.id}>
-                          {r.id}: {r.jobTitle} ({r.department} · {r.workLocation || r.location})
+                          {r.id}: {r.jobTitle} ({r.department} · {r.workLocation || r.location}){r.status?.toLowerCase() !== "open" ? ` [${r.status}]` : ""}
                         </option>
-                      ))}
+                      ))
+                    )}
                   </select>
                 </div>
 
@@ -1209,16 +2229,49 @@ export default function CandidateApplicationsTab({
                   </div>
                 </div>
 
-                {/* Row 7: Resume Link & Skills */}
-                <div className="space-y-1">
-                  <label className="font-semibold text-navy">Resume URL or Portfolio Link</label>
-                  <input
-                    type="url"
-                    value={formResumeLink}
-                    onChange={(e) => setFormResumeLink(e.target.value)}
-                    placeholder="https://drive.google.com/... or LinkedIn CV"
-                    className="w-full px-3 py-2 bg-canvas border border-borderline rounded-lg text-navy placeholder:text-muted"
-                  />
+                {/* Row 7: Resume Upload (PDF File Only) */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="font-semibold text-navy">Resume File (PDF Only)</label>
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 text-primary border border-indigo-200 hover:bg-indigo-100 text-[11px] font-semibold cursor-pointer transition-colors">
+                      {parsingResume ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5" />
+                      )}
+                      <span>{parsingResume ? "Uploading & Parsing PDF..." : formResumeFileName ? "Replace PDF Resume" : "Upload PDF Resume"}</span>
+                      <input
+                        type="file"
+                        accept=".pdf,application/pdf"
+                        onChange={handleResumeFileUpload}
+                        disabled={parsingResume}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+                  {formResumeFileName ? (
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px]">
+                      <span className="inline-flex items-center gap-1.5 font-medium truncate">
+                        <FileText className="w-3.5 h-3.5 shrink-0" />
+                        {formResumeFileName}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFormResumeFileName("");
+                          setFormResumeText("");
+                          setFormResumeLink("");
+                        }}
+                        className="text-emerald-700 hover:text-emerald-950 font-semibold cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-muted">
+                      Upload candidate&apos;s PDF resume directly — text is extracted automatically for AI scoring.
+                    </p>
+                  )}
                 </div>
 
                 <div className="space-y-1">
@@ -1263,6 +2316,54 @@ export default function CandidateApplicationsTab({
                 </div>
               </form>
             )}
+          </div>
+        </div>
+      )}
+
+      {resumePreviewCand && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-surface rounded-2xl border border-borderline shadow-2xl w-full max-w-lg overflow-hidden">
+            <div className="p-4 border-b border-borderline bg-canvas flex items-center justify-between">
+              <div>
+                <h4 className="font-bold text-navy text-sm">{resumePreviewCand.name} — Resume</h4>
+                <p className="text-[11px] text-muted">
+                  Source: {resumePreviewCand.source}
+                  {resumePreviewCand.resumeFileName ? ` · ${resumePreviewCand.resumeFileName}` : ""}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResumePreviewCand(null)}
+                className="p-1.5 rounded-lg text-muted hover:text-navy hover:bg-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 max-h-[65vh] overflow-y-auto text-xs">
+              {resumePreviewCand.resumeLink && (
+                <button
+                  type="button"
+                  onClick={() => openResumeInTab(resumePreviewCand.resumeLink!, resumePreviewCand.resumeFileName)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 text-primary border border-indigo-200 font-semibold hover:bg-indigo-100 cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Open PDF / Profile Link</span>
+                </button>
+              )}
+              {resumePreviewCand.resumeText ? (
+                <div className="bg-canvas border border-borderline rounded-xl p-3 text-[11px] text-slate-700 whitespace-pre-wrap leading-relaxed">
+                  {resumePreviewCand.resumeText}
+                </div>
+              ) : (
+                <div className="bg-canvas border border-borderline rounded-xl p-3 text-[11px] text-slate-700 space-y-1.5">
+                  <div className="font-semibold text-navy">Profile Summary &amp; AI Match</div>
+                  <p>{resumePreviewCand.snippet}</p>
+                  {resumePreviewCand.justification && (
+                    <p className="text-emerald-700 font-medium">{resumePreviewCand.justification}</p>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -1337,15 +2438,69 @@ export default function CandidateApplicationsTab({
                   </>
                 )}
                 {selectedCandidate.resumeLink && (
-                  <a
-                    href={selectedCandidate.resumeLink}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 text-primary hover:bg-indigo-100 font-semibold border border-indigo-200 transition-colors"
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openResumeInTab(
+                        selectedCandidate.resumeLink!,
+                        selectedCandidate.notes?.match(/\[Resume File:\s*([^\]]+)\]/)?.[1]
+                      )
+                    }
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 text-primary hover:bg-indigo-100 font-semibold border border-indigo-200 transition-colors cursor-pointer"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                     <span>View Resume</span>
-                  </a>
+                  </button>
+                )}
+              </div>
+
+              {/* Resume & CV Option (Always available in Candidate Application Info) */}
+              <div className="bg-canvas p-4 rounded-xl border border-borderline space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[10px] font-bold uppercase text-muted tracking-wider flex items-center gap-1.5">
+                    <FileText className="w-3.5 h-3.5 text-primary" />
+                    <span>Resume &amp; CV (PDF File)</span>
+                  </div>
+                  <label className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline cursor-pointer">
+                    {uploadingCardId === selectedCandidate.id ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Upload className="w-3 h-3" />
+                    )}
+                    <span>
+                      {uploadingCardId === selectedCandidate.id
+                        ? "Uploading..."
+                        : selectedCandidate.resumeLink
+                        ? "Replace PDF"
+                        : "+ Upload PDF Resume"}
+                    </span>
+                    <input
+                      type="file"
+                      accept=".pdf,application/pdf"
+                      disabled={uploadingCardId === selectedCandidate.id}
+                      onChange={(e) => handleFmsResumeUpload(selectedCandidate, e)}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+                {selectedCandidate.resumeLink ? (
+                  <div className="flex items-center justify-between gap-2 bg-white p-2.5 rounded-lg border border-borderline">
+                    <span className="text-[11px] text-navy truncate font-medium">
+                      {selectedCandidate.notes?.match(/\[Resume File:\s*([^\]]+)\]/)?.[1] ||
+                        "Uploaded Resume File"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => openResumeInTab(selectedCandidate.resumeLink!, selectedCandidate.notes?.match(/\[Resume File:\s*([^\]]+)\]/)?.[1])}
+                      className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-50 text-primary hover:bg-indigo-100 font-semibold text-[11px] cursor-pointer"
+                    >
+                      Open PDF <ExternalLink className="w-3 h-3" />
+                    </button>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-muted">
+                    No PDF resume uploaded yet. Click &ldquo;+ Upload PDF Resume&rdquo; above to attach and save it.
+                  </p>
                 )}
               </div>
 
@@ -1478,6 +2633,69 @@ export default function CandidateApplicationsTab({
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* ────────────────────────────────────────────────────────── */}
+      {/* MODAL: PHONE PROMPT FOR LINKEDIN-ONLY MOVE TO FMS */}
+      {/* ────────────────────────────────────────────────────────── */}
+      {phonePromptCand && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!phonePromptValue.trim()) return;
+              handlePromoteHunterToFms(phonePromptCand, phonePromptValue, emailPromptValue);
+            }}
+            className="bg-surface rounded-2xl border border-borderline shadow-xl w-full max-w-sm p-5 space-y-3"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-borderline">
+              <h4 className="text-sm font-bold text-navy">Phone Needed for Pipeline FMS</h4>
+              <button
+                type="button"
+                onClick={() => setPhonePromptCand(null)}
+                className="p-1 text-muted hover:text-navy cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-muted">
+              <strong>{phonePromptCand.name}</strong> came from LinkedIn without a phone number. Enter their phone number (once they reply or submit `/apply`) to activate FMS &amp; WhatsApp reminders:
+            </p>
+            <div className="space-y-2">
+              <input
+                required
+                autoFocus
+                type="tel"
+                value={phonePromptValue}
+                onChange={(e) => setPhonePromptValue(e.target.value)}
+                placeholder="Phone number * (e.g. 9820123456)"
+                className="w-full px-3 py-2 rounded-lg border border-borderline bg-white text-xs text-navy"
+              />
+              <input
+                type="email"
+                value={emailPromptValue}
+                onChange={(e) => setEmailPromptValue(e.target.value)}
+                placeholder="Email (optional)"
+                className="w-full px-3 py-2 rounded-lg border border-borderline bg-white text-xs text-navy"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPhonePromptCand(null)}
+                className="px-3 py-1.5 rounded-lg border border-borderline text-xs font-semibold text-muted cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-1.5 rounded-lg bg-primary text-white text-xs font-semibold cursor-pointer"
+              >
+                Save &amp; Move to FMS
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

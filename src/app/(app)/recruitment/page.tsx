@@ -1,21 +1,40 @@
 "use client";
 
-import React, { useState } from "react";
-import { Briefcase, Users, GitFork, Calendar, Plus, BookOpen, ShieldCheck } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Briefcase, Users, GitFork, Calendar, Plus, ShieldCheck, Crosshair } from "lucide-react";
 import RequisitionsTab from "@/components/recruitment/RequisitionsTab";
 import CandidateApplicationsTab from "@/components/recruitment/CandidateApplicationsTab";
 import CandidatePipelineTab from "@/components/recruitment/CandidatePipelineTab";
 import TodayInterviewsTab from "@/components/recruitment/TodayInterviewsTab";
-import PositionKitsTab from "@/components/recruitment/PositionKitsTab";
 import SopComplianceTab from "@/components/recruitment/SopComplianceTab";
+import CandidateHunterTab from "@/components/recruitment/CandidateHunterTab";
 import type { FmsRequisition } from "@/types/fms";
 
-type RecruitmentTabType = "requisitions" | "kits" | "candidates" | "pipeline" | "interviews" | "compliance";
+type RecruitmentTabType = "requisitions" | "hunter" | "candidates" | "pipeline" | "interviews" | "compliance";
 
 export default function RecruitmentPage() {
   const [activeTab, setActiveTab] = useState<RecruitmentTabType>("requisitions");
   const [targetedReqId, setTargetedReqId] = useState<string | undefined>(undefined);
+  const [hunterReq, setHunterReq] = useState<FmsRequisition | null>(null);
   const [autoOpenAddModal, setAutoOpenAddModal] = useState<boolean>(false);
+  const [todayInterviewCount, setTodayInterviewCount] = useState<number | null>(null);
+
+  useEffect(() => {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    fetch(`/api/recruitment/candidates-fms?interviewsDate=${todayIso}`)
+      .then((r) => r.json())
+      .then((json) => {
+        if (json?.success && json.data) {
+          setTodayInterviewCount(Array.isArray(json.data.interviews) ? json.data.interviews.length : 0);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleHuntForReq = (req: FmsRequisition) => {
+    setHunterReq(req);
+    setActiveTab("hunter");
+  };
 
   const handleAddCandidateForReq = (req: FmsRequisition) => {
     setTargetedReqId(req.id);
@@ -56,17 +75,17 @@ export default function RecruitmentPage() {
             </span>
           </button>
 
-          {/* Position Kits: ICP, tests and approval per position (SOP steps 1 and 8) */}
+          {/* Candidate Hunter (Local AI Sourcing, Job Posts & Jarvis) */}
           <button
-            onClick={() => setActiveTab("kits")}
+            onClick={() => setActiveTab("hunter")}
             className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-              activeTab === "kits"
+              activeTab === "hunter"
                 ? "bg-primary text-white shadow-xs"
                 : "text-muted hover:text-navy hover:bg-canvas"
             }`}
           >
-            <BookOpen className="w-3.5 h-3.5" />
-            <span>Position Kits</span>
+            <Crosshair className="w-3.5 h-3.5" />
+            <span>Candidate Hunter</span>
           </button>
 
           {/* Tab 2: Candidate Applications & Intake */}
@@ -123,13 +142,15 @@ export default function RecruitmentPage() {
           >
             <Calendar className="w-3.5 h-3.5" />
             <span>Today's Interviews</span>
-            <span
-              className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                activeTab === "interviews" ? "bg-white/20 text-white" : "bg-emerald-100 text-emerald-800"
-              }`}
-            >
-              5
-            </span>
+            {todayInterviewCount !== null && todayInterviewCount > 0 && (
+              <span
+                className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                  activeTab === "interviews" ? "bg-white/20 text-white" : "bg-emerald-100 text-emerald-800"
+                }`}
+              >
+                {todayInterviewCount}
+              </span>
+            )}
           </button>
           {/* SOP compliance across all candidates */}
           <button
@@ -168,10 +189,20 @@ export default function RecruitmentPage() {
         <RequisitionsTab
           onSelectRequisition={handleSelectRequisition}
           onAddCandidateForReq={handleAddCandidateForReq}
+          onHuntCandidatesForReq={handleHuntForReq}
         />
       )}
 
-      {activeTab === "kits" && <PositionKitsTab />}
+      {activeTab === "hunter" && (
+        <CandidateHunterTab
+          initialRequisition={hunterReq}
+          onShortlistedToApplications={() => setActiveTab("candidates")}
+          onShortlistedToPipeline={(reqId) => {
+            if (reqId) setTargetedReqId(reqId);
+            setActiveTab("pipeline");
+          }}
+        />
+      )}
 
       {activeTab === "compliance" && <SopComplianceTab />}
 
