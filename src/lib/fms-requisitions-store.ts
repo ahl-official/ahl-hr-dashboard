@@ -1,9 +1,12 @@
 import type { FmsRequisition } from "@/types/fms";
-import { getAllRequisitions, createRequisition, updateRequisition } from "./fms-sheets";
+import { getLiveRequisitions, createRequisition, updateRequisition } from "./fms-sheets";
 import extractedData from "./fms-extracted-data.json";
 
 // In-memory cache for fast local access and mutations
 let cachedRequisitions: FmsRequisition[] | null = null;
+let cachedAt = 0;
+// Each server keeps its own copy, so it must be re-read to see requisitions added through another one.
+const CACHE_TTL_MS = 30_000;
 
 function parseRequisitionsFromExtractedData(): FmsRequisition[] {
   const rows = (extractedData as any)["Requisitions"] || [];
@@ -78,22 +81,23 @@ function parseRequisitionsFromExtractedData(): FmsRequisition[] {
  * Initializes and returns all job requisitions from cache, sheet, or seed snapshot.
  */
 export async function getFmsRequisitionsStore(): Promise<FmsRequisition[]> {
-  if (cachedRequisitions) {
+  if (cachedRequisitions && Date.now() - cachedAt < CACHE_TTL_MS) {
     return cachedRequisitions;
   }
 
   try {
-    const sheetData = await getAllRequisitions();
-    if (sheetData && sheetData.length > 0) {
+    const sheetData = await getLiveRequisitions();
+    if (sheetData.length > 0) {
       cachedRequisitions = sheetData;
+      cachedAt = Date.now();
       return cachedRequisitions;
     }
   } catch (err) {
-    console.warn("[fms-requisitions-store] Fallback to pre-extracted data:", err);
+    console.warn("[fms-requisitions-store] Live read failed, using the last known list:", err);
   }
 
-  cachedRequisitions = parseRequisitionsFromExtractedData();
-  return cachedRequisitions;
+  // Not cached, so the next request tries the sheet again.
+  return cachedRequisitions ?? parseRequisitionsFromExtractedData();
 }
 
 /**
@@ -116,59 +120,34 @@ export async function getFmsRequisitionsStats() {
 }
 
 /**
- * Creates a new requisition, prepends to cache, and attempts to persist.
+ * Creates a new requisition in the sheet, which assigns its ID. Throws when it could not be saved.
  */
 export async function addFmsRequisitionStore(
   input: Omit<FmsRequisition, "id" | "createdDate">
 ): Promise<FmsRequisition> {
-  const current = await getFmsRequisitionsStore();
-  const year = new Date().getFullYear();
-  const seq = current.length + 1;
-  const newId = `REQ-${year}-${String(seq).padStart(3, "0")}`;
-  const now = new Date().toISOString().slice(0, 10);
-
-  const newRecord: FmsRequisition = {
+  const record = {
     ...input,
-    id: newId,
-    createdDate: now,
     status: input.status || "Open",
     openings: Number(input.openings) || 1,
     priority: input.priority || "Medium",
     brand: input.brand || "ahl",
   };
-
-  current.unshift(newRecord);
-  cachedRequisitions = current;
-
-  // Persist to Google Sheets if connected (non-blocking)
-  createRequisition(newRecord).catch((err) => {
-    console.warn("[fms-requisitions-store] Background sync to sheet skipped/failed:", err);
-  });
-
-  return newRecord;
+  const { id } = await createRequisition(record);
+  cachedAt = 0; // re-read the list next time
+  return { ...record, id, createdDate: new Date().toISOString().slice(0, 10) };
 }
 
 /**
- * Updates an existing requisition's status, priority, or fields.
+ * Updates an existing requisition's status, priority, or fields. Throws when it could not be saved.
  */
 export async function updateFmsRequisitionStore(
   id: string,
   updates: Partial<FmsRequisition>
 ): Promise<FmsRequisition | null> {
-  const current = await getFmsRequisitionsStore();
-  const index = current.findIndex((r) => r.id === id);
-  if (index === -1) return null;
-
-  current[index] = {
-    ...current[index],
-    ...updates,
-  };
-  cachedRequisitions = current;
-
-  // Persist to Google Sheets if connected (non-blocking)
-  updateRequisition(id, updates).catch((err) => {
-    console.warn("[fms-requisitions-store] Background sync update skipped/failed:", err);
-  });
-
-  return current[index];
+  const current = (await getFmsRequisitionsStore()).find((r) => r.id === id);
+  if (!current) return null;
+  const { success } = await updateRequisition(id, updates);
+  if (!success) return null;
+  cachedAt = 0;
+  return { ...current, ...updates, id };
 }

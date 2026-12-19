@@ -19,6 +19,7 @@ import {
   applyStatusDates,
   rowToCandidateFields,
 } from "./candidate-fms-schema.ts";
+import { REQUISITION_FIELD_HEADERS, idTakenByEarlierRow, nextRequisitionId } from "./requisition-id.ts";
 
 const FMS_SPREADSHEET_ID = process.env.HR_FMS_SPREADSHEET_ID || "15BDPmgFmIavjCkk9PKvWBFkhgsg64s3LGY3e1KW_wXM";
 const SHEETS_BASE = "https://sheets.googleapis.com/v4/spreadsheets";
@@ -369,7 +370,20 @@ export async function deleteFmsCandidate(id: string): Promise<{ success: boolean
 // ──────────────────────────────────────────────────────────
 
 export async function getAllRequisitions(): Promise<FmsRequisition[]> {
-  const rows = await getFmsValues("Requisitions!A:Y");
+  return parseRequisitionRows(await getFmsValues("Requisitions!A:Y"));
+}
+
+/** Requisitions straight from the sheet. Throws when it cannot be read, instead of using the bundled old list. */
+export async function getLiveRequisitions(): Promise<FmsRequisition[]> {
+  return parseRequisitionRows(await readFmsLive("Requisitions!A:Y"));
+}
+
+async function readFmsLive(range: string): Promise<unknown[][]> {
+  const url = `${SHEETS_BASE}/${getFmsDatabaseId()}/values/${encodeURIComponent(range)}?majorDimension=ROWS&valueRenderOption=UNFORMATTED_VALUE`;
+  return (await googleRequest<{ values?: unknown[][] }>(url)).values || [];
+}
+
+function parseRequisitionRows(rows: unknown[][]): FmsRequisition[] {
   if (!rows || rows.length <= 1) return [];
 
   const headers = rows[0].map(clean);
@@ -427,10 +441,12 @@ export async function getRequisitionById(id: string): Promise<FmsRequisition | n
 }
 
 export async function createRequisition(
-  input: Omit<FmsRequisition, "id" | "createdDate"> & { id?: string }
+  input: Omit<FmsRequisition, "id" | "createdDate">
 ): Promise<{ success: boolean; id: string }> {
-  const existing = await getAllRequisitions();
-  const id = input.id || `REQ-${new Date().getFullYear()}-${String(existing.length + 1).padStart(3, "0")}`;
+  // Numbered from a live read: the in-memory list or the bundled fallback could be missing recent IDs.
+  const year = new Date().getFullYear();
+  const readIds = async () => (await readFmsLive("Requisitions!A:A")).map((r) => r[0]);
+  let id = nextRequisitionId(await readIds(), year);
   const now = new Date().toISOString().slice(0, 10);
 
   const row = [
@@ -461,31 +477,48 @@ export async function createRequisition(
     input.notes || "",
   ];
 
-  await appendFmsValues("Requisitions!A:Y", [row]);
+  const range = "Requisitions!A:Y";
+  const appended = await googleRequest<{ updates?: { updatedRange?: string } }>(
+    `${SHEETS_BASE}/${getFmsDatabaseId()}/values/${encodeURIComponent(range)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+    { method: "POST", body: JSON.stringify({ range, majorDimension: "ROWS", values: [row] }) }
+  );
+
+  // Another server may have taken the same number a moment earlier; the later row moves to the next one.
+  const rowNumber = Number(appended.updates?.updatedRange?.match(/![A-Z]+(\d+)/)?.[1]);
+  for (let attempt = 0; rowNumber && attempt < 5; attempt++) {
+    const ids = await readIds();
+    if (!idTakenByEarlierRow(ids, rowNumber)) break;
+    id = nextRequisitionId(ids, year);
+    await writeRequisitionCells([{ range: `Requisitions!A${rowNumber}`, values: [[id]] }]);
+  }
   return { success: true, id };
 }
 
+async function writeRequisitionCells(data: Array<{ range: string; values: unknown[][] }>) {
+  await googleRequest<any>(`${SHEETS_BASE}/${getFmsDatabaseId()}/values:batchUpdate`, {
+    method: "POST",
+    body: JSON.stringify({ valueInputOption: "USER_ENTERED", data }),
+  });
+}
+
+/** Saves every changed field of a requisition, by column name. Throws when the sheet cannot be updated. */
 export async function updateRequisition(
   id: string,
   updates: Partial<FmsRequisition>
 ): Promise<{ success: boolean }> {
-  const rows = await getFmsValues("Requisitions!A:Y");
-  if (!rows || rows.length <= 1) return { success: false };
+  const rows = await readFmsLive("Requisitions!A:Y");
+  const rowIndex = rows.findIndex((r, i) => i > 0 && clean(r[0]) === id);
+  if (rowIndex === -1) return { success: false };
 
-  const idCol = 0;
-  let targetRowIndex = -1;
-  for (let i = 1; i < rows.length; i++) {
-    if (clean(rows[i][idCol]) === id) {
-      targetRowIndex = i + 1;
-      break;
-    }
-  }
-
-  if (targetRowIndex === -1) return { success: false };
-
-  if (updates.status) {
-    await updateFmsValues(`Requisitions!J${targetRowIndex}`, [[updates.status]]);
-  }
+  const columns = headerMap(rows[0].map(clean));
+  const data = Object.entries(updates).flatMap(([field, value]) => {
+    const header = REQUISITION_FIELD_HEADERS[field];
+    const col = header === undefined ? undefined : columns.get(normalizeKey(header));
+    return col === undefined || value === undefined
+      ? []
+      : [{ range: `Requisitions!${columnLetter(col + 1)}${rowIndex + 1}`, values: [[value]] }];
+  });
+  if (data.length) await writeRequisitionCells(data);
   return { success: true };
 }
 
